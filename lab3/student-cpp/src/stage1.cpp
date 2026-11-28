@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -186,28 +187,95 @@ uint64_t count_routes(const flight_index &index, const query &q) {
   return count;
 }
 
-int main(int argc, const char *argv[]) {
-  if (argc > 3) {
-    std::cerr << "usage: stage1 [schedule.bin] [queries.txt]" << std::endl;
-    return invalid_arguments_exit_code;
+struct program_options {
+  std::string schedule_path = "../data/schedule.bin";
+  std::string queries_path = "../data/queries.txt";
+  std::vector<int> query_numbers;
+};
+
+std::vector<int> parse_query_numbers(std::string_view text) {
+  std::vector<int> numbers;
+
+  size_t begin = 0;
+  while (begin < text.size()) {
+    const size_t end = text.find(',', begin);
+    const std::string_view item = text.substr(begin, end - begin);
+
+    int number = 0;
+    std::from_chars(item.data(), item.data() + item.size(), number);
+
+    numbers.push_back(number);
+    if (end == std::string_view::npos) {
+      break;
+    }
+
+    begin = end + 1;
   }
 
-  const std::string schedule_path = argc > 1 ? argv[1] : "../data/schedule.bin";
-  const std::string queries_path = argc > 2 ? argv[2] : "../data/queries.txt";
+  return numbers;
+}
 
+program_options parse_arguments(int argc, const char *argv[]) {
+  program_options options;
+  int positional_count = 0;
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view argument = argv[i];
+    if (argument == "--queries") {
+      options.query_numbers = parse_query_numbers(argv[++i]);
+    } else if (positional_count == 0) {
+      options.schedule_path = argument;
+      ++positional_count;
+    } else if (positional_count == 1) {
+      options.queries_path = argument;
+      ++positional_count;
+    }
+  }
+
+  return options;
+}
+
+std::vector<size_t> select_queries(const std::vector<int> &query_numbers,
+                                   size_t query_count) {
+  std::vector<size_t> selected;
+
+  if (query_numbers.empty()) {
+    selected.reserve(query_count);
+    for (size_t i = 0; i < query_count; ++i) {
+      selected.push_back(i);
+    }
+
+    return selected;
+  }
+
+  for (int number : query_numbers) {
+    selected.push_back(number - 1);
+  }
+
+  return selected;
+}
+
+int main(int argc, const char *argv[]) {
   try {
-    const auto schedule = lab3::schedule::open(schedule_path);
-    const auto queries = load_queries(queries_path);
+    const auto options = parse_arguments(argc, argv);
+    const auto schedule = lab3::schedule::open(options.schedule_path);
+    const auto queries = load_queries(options.queries_path);
     const auto index = build_flight_index(schedule);
+    const auto selected = select_queries(options.query_numbers, queries.size());
 
-    std::cout << "schedule: " << schedule.n_airports << " airports, "
-              << schedule.n_airlines << " airlines, " << schedule.n_flights
-              << " flights\n";
-
-    for (size_t i = 0; i < queries.size(); ++i) {
+    for (size_t i : selected) {
       const query &q = queries[i];
+
+      const auto started = std::chrono::steady_clock::now();
+      const uint64_t count = count_routes(index, q);
+      const auto finished = std::chrono::steady_clock::now();
+
+      const auto elapsed =
+          std::chrono::duration_cast<std::chrono::milliseconds>(finished -
+                                                                started);
+
       std::cout << "Q" << i + 1 << ' ' << q.from << ' ' << q.to << ' ' << q.day
-                << " count=" << count_routes(index, q) << std::endl;
+                << " count=" << count << " ms=" << elapsed.count() << std::endl;
     }
   } catch (const std::exception &e) {
     std::cerr << "error: " << e.what() << '\n';
