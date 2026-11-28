@@ -90,16 +90,17 @@ flight_index build_flight_index(const lab3::schedule &schedule) {
   return index;
 }
 
-size_t count_departures(const flight_index &index, const std::string &from,
-                        int day) {
-  const auto airport = index.airport_ids_by_code.find(from);
+size_t count_direct_flights(const lab3::schedule &schedule,
+                            const flight_index &index, const query &q) {
+  const auto airport = index.airport_ids_by_code.find(q.from);
   if (airport == index.airport_ids_by_code.end()) {
-    throw std::runtime_error("unknown departure airport " + from);
+    throw std::runtime_error("unknown departure airport " + q.from);
   }
 
   const int32_t airport_id = airport->second;
   const auto &flights = index.flights_from[airport_id];
-  const int32_t day_begin_mins = day * 1440;
+
+  const int32_t day_begin_mins = q.day * 1440;
   const int32_t day_end_mins = day_begin_mins + 1440;
 
   const auto comp = [](const indexed_flight &flight, int32_t minute) {
@@ -111,7 +112,14 @@ size_t count_departures(const flight_index &index, const std::string &from,
   const auto last =
       std::lower_bound(flights.begin(), flights.end(), day_end_mins, comp);
 
-  return std::distance(first, last);
+  size_t count = 0;
+  for (auto it = first; it != last; ++it) {
+    if (schedule.get(it->id).to == q.to) {
+      ++count;
+    }
+  }
+
+  return count;
 }
 
 int main(int argc, const char *argv[]) {
@@ -136,7 +144,7 @@ int main(int argc, const char *argv[]) {
     for (size_t i = 0; i < queries.size(); ++i) {
       const query &q = queries[i];
       std::cout << "Q" << i + 1 << ' ' << q.from << ' ' << q.to << ' ' << q.day
-                << " departures=" << count_departures(index, q.from, q.day)
+                << " direct=" << count_direct_flights(schedule, index, q)
                 << std::endl;
     }
   } catch (const std::exception &e) {
