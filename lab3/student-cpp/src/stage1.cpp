@@ -138,10 +138,56 @@ int32_t airport_id(const flight_index &index, const std::string &code) {
   return airport->second;
 }
 
-uint64_t count_routes(const flight_index &index, const query &q) {
+struct route {
+  int32_t price;
+  int32_t duration;
+  int32_t first_id;
+  int32_t second_id = -1;
+  int32_t third_id = -1;
+};
+
+struct search_result {
+  uint64_t count = 0;
+  std::vector<route> top;
+};
+
+bool route_less(const route &a, const route &b) {
+  if (a.price != b.price) {
+    return a.price < b.price;
+  }
+
+  if (a.duration != b.duration) {
+    return a.duration < b.duration;
+  }
+
+  if (a.first_id != b.first_id) {
+    return a.first_id < b.first_id;
+  }
+
+  if (a.second_id != b.second_id) {
+    return a.second_id < b.second_id;
+  }
+
+  return a.third_id < b.third_id;
+}
+
+void add_route(std::vector<route> &top, const route &candidate) {
+  if (top.size() == 10 && !route_less(candidate, top.back())) {
+    return;
+  }
+
+  const auto position =
+      std::lower_bound(top.begin(), top.end(), candidate, route_less);
+  top.insert(position, candidate);
+  if (top.size() > 10) {
+    top.pop_back();
+  }
+}
+
+search_result search_routes(const flight_index &index, const query &q) {
   const int32_t from = airport_id(index, q.from);
   const int32_t to = airport_id(index, q.to);
-  uint64_t count = 0;
+  search_result result;
 
   const auto first_range = departure_range(index.flights_from[from],
                                            q.day * 1440, (q.day + 1) * 1440);
@@ -150,7 +196,9 @@ uint64_t count_routes(const flight_index &index, const query &q) {
     const flight_data &first = index.flights[first_it->id];
 
     if (first.to == to) {
-      ++count;
+      ++result.count;
+      add_route(result.top,
+                {first.base_price, first.arr - first.dep, first_it->id});
       continue;
     }
 
@@ -169,7 +217,10 @@ uint64_t count_routes(const flight_index &index, const query &q) {
       }
 
       if (second.to == to) {
-        ++count;
+        ++result.count;
+        add_route(result.top,
+                  {first.base_price + second.base_price, second.arr - first.dep,
+                   first_it->id, second_it->id});
         continue;
       }
 
@@ -177,14 +228,19 @@ uint64_t count_routes(const flight_index &index, const query &q) {
           index.flights_to[to], second.arr + 60, second.arr + 361);
       for (auto third_it = third_range.first; third_it != third_range.second;
            ++third_it) {
-        if (index.flights[third_it->id].from == second.to) {
-          ++count;
+        const flight_data &third = index.flights[third_it->id];
+        if (third.from == second.to) {
+          ++result.count;
+          add_route(result.top,
+                    {first.base_price + second.base_price + third.base_price,
+                     third.arr - first.dep, first_it->id, second_it->id,
+                     third_it->id});
         }
       }
     }
   }
 
-  return count;
+  return result;
 }
 
 struct program_options {
@@ -267,7 +323,7 @@ int main(int argc, const char *argv[]) {
       const query &q = queries[i];
 
       const auto started = std::chrono::steady_clock::now();
-      const uint64_t count = count_routes(index, q);
+      const search_result result = search_routes(index, q);
       const auto finished = std::chrono::steady_clock::now();
 
       const auto elapsed =
@@ -275,7 +331,21 @@ int main(int argc, const char *argv[]) {
                                                                 started);
 
       std::cout << "Q" << i + 1 << ' ' << q.from << ' ' << q.to << ' ' << q.day
-                << " count=" << count << " ms=" << elapsed.count() << std::endl;
+                << " count=" << result.count << " ms=" << elapsed.count()
+                << std::endl;
+
+      for (const route &r : result.top) {
+        std::cout << "  " << r.price << ' ' << r.duration << ' ' << r.first_id;
+        if (r.second_id >= 0) {
+          std::cout << '-' << r.second_id;
+        }
+
+        if (r.third_id >= 0) {
+          std::cout << '-' << r.third_id;
+        }
+
+        std::cout << std::endl;
+      }
     }
   } catch (const std::exception &e) {
     std::cerr << "error: " << e.what() << '\n';
