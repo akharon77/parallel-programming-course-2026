@@ -268,6 +268,8 @@ void merge_result(search_result &result, const search_result &part) {
   }
 }
 
+std::vector<uint64_t> worker_counts;
+
 search_result search_routes(const flight_index &index, const query &q,
                             size_t thread_count) {
   const int32_t from = airport_id(index, q.from);
@@ -278,9 +280,16 @@ search_result search_routes(const flight_index &index, const query &q,
       std::distance(first_range.first, first_range.second);
   const size_t worker_count = std::min(thread_count, flight_count);
 
-  if (worker_count <= 1) {
-    return search_first_range(index, from, to, first_range.first,
-                              first_range.second);
+  if (worker_count == 0) {
+    worker_counts.clear();
+    return {};
+  }
+
+  if (worker_count == 1) {
+    search_result result = search_first_range(
+        index, from, to, first_range.first, first_range.second);
+    worker_counts = {result.count};
+    return result;
   }
 
   std::vector<search_result> partial_results(worker_count);
@@ -302,8 +311,10 @@ search_result search_routes(const flight_index &index, const query &q,
   }
 
   search_result result;
-  for (const auto &partial : partial_results) {
-    merge_result(result, partial);
+  worker_counts.resize(worker_count);
+  for (size_t worker = 0; worker < worker_count; ++worker) {
+    worker_counts[worker] = partial_results[worker].count;
+    merge_result(result, partial_results[worker]);
   }
 
   return result;
@@ -314,6 +325,7 @@ struct program_options {
   std::string queries_path = "../data/queries.txt";
   std::vector<int> query_numbers;
   size_t thread_count = 1;
+  bool show_worker_stats = false;
 };
 
 std::vector<int> parse_query_numbers(std::string_view text) {
@@ -351,6 +363,9 @@ program_options parse_arguments(int argc, const char *argv[]) {
       const std::string_view value = argv[++i];
       std::from_chars(value.data(), value.data() + value.size(),
                       options.thread_count);
+
+    } else if (argument == "--stats") {
+      options.show_worker_stats = true;
 
     } else if (positional_count == 0) {
       options.schedule_path = argument;
@@ -420,6 +435,13 @@ int main(int argc, const char *argv[]) {
         }
 
         std::cout << std::endl;
+      }
+
+      if (options.show_worker_stats) {
+        for (size_t worker = 0; worker < worker_counts.size(); ++worker) {
+          std::cout << "worker " << worker
+                    << " routes=" << worker_counts[worker] << '\n';
+        }
       }
     }
   } catch (const std::exception &e) {

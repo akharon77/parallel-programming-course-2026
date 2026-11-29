@@ -202,7 +202,7 @@ int32_t current_from = 0;
 int32_t current_to = 0;
 task_pool *current_pool = nullptr;
 std::vector<search_result> *current_results = nullptr;
-size_t current_chunk_size = 64;
+size_t global_chunk_size = 64;
 
 void search_third_range(const flight_data &first, int32_t first_id,
                         const flight_data &second, int32_t second_id,
@@ -279,7 +279,7 @@ void search_first_range(flight_iterator begin, flight_iterator end,
     const int32_t first_id = first_it->id;
     for (auto begin = second_range.first; begin != second_range.second;) {
       const auto end =
-          begin + std::min<std::ptrdiff_t>(current_chunk_size,
+          begin + std::min<std::ptrdiff_t>(global_chunk_size,
                                            second_range.second - begin);
       current_pool->submit(
           [first, first_id, begin, end](size_t current_worker) {
@@ -297,9 +297,12 @@ void merge_result(search_result &result, const search_result &part) {
   }
 }
 
+std::vector<uint64_t> worker_counts;
+
 search_result search_routes(const flight_index &index, const query &q,
                             size_t thread_count, size_t chunk_size) {
-  current_chunk_size = chunk_size;
+  worker_counts.assign(thread_count, 0);
+  global_chunk_size = chunk_size;
   current_from = airport_id(index, q.from);
   current_to = airport_id(index, q.to);
   const auto first_range = departure_range(index.flights_from[current_from],
@@ -328,8 +331,9 @@ search_result search_routes(const flight_index &index, const query &q,
   current_pool = nullptr;
 
   search_result result;
-  for (const auto &partial : partial_results) {
-    merge_result(result, partial);
+  for (size_t worker = 0; worker < thread_count; ++worker) {
+    worker_counts[worker] = partial_results[worker].count;
+    merge_result(result, partial_results[worker]);
   }
 
   return result;
@@ -341,6 +345,7 @@ struct program_options {
   std::vector<int> query_numbers;
   size_t thread_count = 1;
   size_t chunk_size = 64;
+  bool show_worker_stats = false;
 };
 
 std::vector<int> parse_query_numbers(std::string_view text) {
@@ -390,6 +395,9 @@ program_options parse_arguments(int argc, const char *argv[]) {
 
     } else if (argument == "--chunk") {
       options.chunk_size = parse_positive(argv[++i]);
+
+    } else if (argument == "--stats") {
+      options.show_worker_stats = true;
 
     } else if (positional_count == 0) {
       options.schedule_path = argument;
@@ -459,6 +467,13 @@ int main(int argc, const char *argv[]) {
         }
 
         std::cout << std::endl;
+      }
+
+      if (options.show_worker_stats) {
+        for (size_t worker = 0; worker < worker_counts.size(); ++worker) {
+          std::cout << "worker " << worker
+                    << " routes=" << worker_counts[worker] << '\n';
+        }
       }
     }
   } catch (const std::exception &e) {
