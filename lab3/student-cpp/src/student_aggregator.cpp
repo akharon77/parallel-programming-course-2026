@@ -1,5 +1,5 @@
 // Your stage 2 solution. Run: ./run.sh --impl student --rate 100
-#include <stdexcept>
+#include <utility>
 
 #include "aggregator.hpp"
 
@@ -10,7 +10,8 @@ public:
     explicit student_aggregator(lab3::kit& k) : kit_(k) {}
 
     void search(std::shared_ptr<const lab3::search> s, std::function<void(lab3::answer)> done) override {
-        throw std::logic_error("TODO stage 2");
+        std::vector<lab3::answer::route_result> results(s->routes.size());
+        done(lab3::answer::of(*s, std::move(results)));
     }
 
 private:
