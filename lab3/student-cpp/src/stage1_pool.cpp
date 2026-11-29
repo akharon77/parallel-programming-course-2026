@@ -44,7 +44,8 @@ struct flight_index {
   std::vector<flight_data> flights;
   std::unordered_map<std::string, int32_t> airport_ids_by_code;
   std::vector<std::vector<indexed_flight>> flights_from;
-  std::vector<std::vector<indexed_flight>> flights_to;
+  std::vector<std::unordered_map<int32_t, std::vector<indexed_flight>>>
+      flights_between;
 };
 
 std::vector<query> load_queries(const std::string &path) {
@@ -84,7 +85,7 @@ void build_flights(const lab3::schedule &schedule, flight_index &index) {
   index.flights.resize(schedule.n_flights);
 
   index.flights_from.resize(schedule.n_airports);
-  index.flights_to.resize(schedule.n_airports);
+  index.flights_between.resize(schedule.n_airports);
 
   for (int32_t flight_id = 0; flight_id < schedule.n_flights; ++flight_id) {
     const lab3::flight flight = schedule.get(flight_id);
@@ -101,15 +102,17 @@ void build_flights(const lab3::schedule &schedule, flight_index &index) {
     index.flights[flight_id] = {flight.dep, flight.arr, flight.base_price,
                                 from_id, to_id};
     index.flights_from[from_id].push_back({flight_id, flight.dep});
-    index.flights_to[to_id].push_back({flight_id, flight.dep});
+    index.flights_between[to_id][from_id].push_back({flight_id, flight.dep});
   }
 
   for (auto &flights : index.flights_from) {
     sort_flights(flights);
   }
 
-  for (auto &flights : index.flights_to) {
-    sort_flights(flights);
+  for (auto &by_origin : index.flights_between) {
+    for (auto &entry : by_origin) {
+      sort_flights(entry.second);
+    }
   }
 }
 
@@ -207,10 +210,6 @@ void search_third_range(const flight_data &first, int32_t first_id,
   search_result &result = (*current_results)[worker];
   for (auto third_it = begin; third_it != end; ++third_it) {
     const flight_data &third = current_index->flights[third_it->id];
-    if (third.from != second.to) {
-      continue;
-    }
-
     ++result.count;
     add_route(result.top,
               {first.base_price + second.base_price + third.base_price,
@@ -236,9 +235,18 @@ void search_second_range(const flight_data &first, int32_t first_id,
       continue;
     }
 
-    const auto third_range =
-        departure_range(current_index->flights_to[current_to], second.arr + 60,
-                        second.arr + 361);
+    const auto &by_origin = current_index->flights_between[current_to];
+    const auto third_flights = by_origin.find(second.to);
+    if (third_flights == by_origin.end()) {
+      continue;
+    }
+
+    const auto third_range = departure_range(third_flights->second,
+                                             second.arr + 60, second.arr + 361);
+    if (third_range.first == third_range.second) {
+      continue;
+    }
+
     const int32_t second_id = second_it->id;
     current_pool->submit([first, first_id, second, second_id,
                           third_range](size_t current_worker) {

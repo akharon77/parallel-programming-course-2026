@@ -39,7 +39,8 @@ struct flight_index {
   std::vector<flight_data> flights;
   std::unordered_map<std::string, int32_t> airport_ids_by_code;
   std::vector<std::vector<indexed_flight>> flights_from;
-  std::vector<std::vector<indexed_flight>> flights_to;
+  std::vector<std::unordered_map<int32_t, std::vector<indexed_flight>>>
+      flights_between;
 };
 
 std::vector<query> load_queries(const std::string &path) {
@@ -79,7 +80,7 @@ void build_flights(const lab3::schedule &schedule, flight_index &index) {
   index.flights.resize(schedule.n_flights);
 
   index.flights_from.resize(schedule.n_airports);
-  index.flights_to.resize(schedule.n_airports);
+  index.flights_between.resize(schedule.n_airports);
 
   for (int32_t flight_id = 0; flight_id < schedule.n_flights; ++flight_id) {
     const lab3::flight flight = schedule.get(flight_id);
@@ -96,14 +97,16 @@ void build_flights(const lab3::schedule &schedule, flight_index &index) {
     index.flights[flight_id] = {flight.dep, flight.arr, flight.base_price,
                                 from_id, to_id};
     index.flights_from[from_id].push_back({flight_id, flight.dep});
-    index.flights_to[to_id].push_back({flight_id, flight.dep});
+    index.flights_between[to_id][from_id].push_back({flight_id, flight.dep});
   }
 
   for (auto &flights : index.flights_from) {
     sort_flights(flights);
   }
-  for (auto &flights : index.flights_to) {
-    sort_flights(flights);
+  for (auto &by_origin : index.flights_between) {
+    for (auto &entry : by_origin) {
+      sort_flights(entry.second);
+    }
   }
 }
 
@@ -224,18 +227,22 @@ search_result search_routes(const flight_index &index, const query &q) {
         continue;
       }
 
+      const auto &by_origin = index.flights_between[to];
+      const auto third_flights = by_origin.find(second.to);
+      if (third_flights == by_origin.end()) {
+        continue;
+      }
+
       const auto third_range = departure_range(
-          index.flights_to[to], second.arr + 60, second.arr + 361);
+          third_flights->second, second.arr + 60, second.arr + 361);
       for (auto third_it = third_range.first; third_it != third_range.second;
            ++third_it) {
         const flight_data &third = index.flights[third_it->id];
-        if (third.from == second.to) {
-          ++result.count;
-          add_route(result.top,
-                    {first.base_price + second.base_price + third.base_price,
-                     third.arr - first.dep, first_it->id, second_it->id,
-                     third_it->id});
-        }
+        ++result.count;
+        add_route(result.top,
+                  {first.base_price + second.base_price + third.base_price,
+                   third.arr - first.dep, first_it->id, second_it->id,
+                   third_it->id});
       }
     }
   }
