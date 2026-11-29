@@ -202,6 +202,7 @@ int32_t current_from = 0;
 int32_t current_to = 0;
 task_pool *current_pool = nullptr;
 std::vector<search_result> *current_results = nullptr;
+size_t current_chunk_size = 64;
 
 void search_third_range(const flight_data &first, int32_t first_id,
                         const flight_data &second, int32_t second_id,
@@ -276,11 +277,16 @@ void search_first_range(flight_iterator begin, flight_iterator end,
     const auto second_range = departure_range(
         current_index->flights_from[first.to], first.arr + 60, first.arr + 361);
     const int32_t first_id = first_it->id;
-    current_pool->submit(
-        [first, first_id, second_range](size_t current_worker) {
-          search_second_range(first, first_id, second_range.first,
-                              second_range.second, current_worker);
-        });
+    for (auto begin = second_range.first; begin != second_range.second;) {
+      const auto end =
+          begin + std::min<std::ptrdiff_t>(current_chunk_size,
+                                           second_range.second - begin);
+      current_pool->submit(
+          [first, first_id, begin, end](size_t current_worker) {
+            search_second_range(first, first_id, begin, end, current_worker);
+          });
+      begin = end;
+    }
   }
 }
 
@@ -292,7 +298,8 @@ void merge_result(search_result &result, const search_result &part) {
 }
 
 search_result search_routes(const flight_index &index, const query &q,
-                            size_t thread_count) {
+                            size_t thread_count, size_t chunk_size) {
+  current_chunk_size = chunk_size;
   current_from = airport_id(index, q.from);
   current_to = airport_id(index, q.to);
   const auto first_range = departure_range(index.flights_from[current_from],
@@ -333,6 +340,7 @@ struct program_options {
   std::string queries_path = "../data/queries.txt";
   std::vector<int> query_numbers;
   size_t thread_count = 1;
+  size_t chunk_size = 64;
 };
 
 std::vector<int> parse_query_numbers(std::string_view text) {
@@ -359,7 +367,12 @@ std::vector<int> parse_query_numbers(std::string_view text) {
 
 size_t parse_positive(std::string_view value) {
   size_t number = 0;
-  std::from_chars(value.data(), value.data() + value.size(), number);
+  const auto result =
+      std::from_chars(value.data(), value.data() + value.size(), number);
+  if (result.ptr != value.data() + value.size() || number == 0) {
+    throw std::invalid_argument("expected a positive integer, got " +
+                                std::string(value));
+  }
   return number;
 }
 
@@ -374,6 +387,9 @@ program_options parse_arguments(int argc, const char *argv[]) {
 
     } else if (argument == "--threads") {
       options.thread_count = parse_positive(argv[++i]);
+
+    } else if (argument == "--chunk") {
+      options.chunk_size = parse_positive(argv[++i]);
 
     } else if (positional_count == 0) {
       options.schedule_path = argument;
@@ -421,7 +437,7 @@ int main(int argc, const char *argv[]) {
 
       const auto started = std::chrono::steady_clock::now();
       const search_result result =
-          search_routes(index, q, options.thread_count);
+          search_routes(index, q, options.thread_count, options.chunk_size);
       const auto finished = std::chrono::steady_clock::now();
 
       const auto elapsed =
