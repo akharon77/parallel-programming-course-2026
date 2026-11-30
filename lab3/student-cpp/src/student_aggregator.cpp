@@ -1,5 +1,6 @@
 // Your stage 2 solution. Run: ./run.sh --impl student --rate 100
 #include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/thread_pool.hpp>
 
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <deque>
 #include <mutex>
+#include <stop_token>
 #include <unordered_map>
 #include <utility>
 
@@ -14,6 +16,8 @@
 #include "src/airline_client.hpp"
 
 namespace {
+
+constexpr auto deadline_reserve = std::chrono::milliseconds(5);
 
 struct flight_position {
   size_t route;
@@ -58,10 +62,11 @@ std::vector<key_request> collect_requests(const lab3::search &s) {
 class search_state {
 public:
   search_state(lab3::kit &kit, std::shared_ptr<const lab3::search> s,
-               std::function<void(lab3::answer)> done)
+               std::function<void(lab3::answer)> done,
+               boost::asio::thread_pool &pool)
       : client_(kit.client), s_(std::move(s)), done_(std::move(done)),
         requests_(collect_requests(*s_)), no_seats_(s_->routes.size(), false),
-        pending_(requests_.size()) {
+        pending_(requests_.size()), timer_(pool.get_executor()) {
     for (const auto &route : s_->routes) {
       flight_prices_.emplace_back(route.flights.size(), -1);
     }
@@ -70,38 +75,74 @@ public:
   const std::vector<key_request> &requests() const { return requests_; }
 
   std::chrono::nanoseconds remaining() const {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        s_->remaining());
+    const auto remaining =
+        std::max(lab3::clock::duration::zero(),
+                 s_->deadline - deadline_reserve - lab3::clock::now());
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(remaining);
   }
 
   lab3::price_result fetch(const lab3::price_key &key) {
-    return client_.get(key, s_->id, remaining());
+    return client_.get(key, s_->id, remaining(), stop_.get_token());
+  }
+
+  void set_timer(const std::shared_ptr<search_state> &state) {
+    timer_.expires_at(s_->deadline - deadline_reserve);
+    timer_.async_wait([state](const boost::system::error_code &ec) {
+      if (ec) {
+        return;
+      }
+
+      state->finish();
+    });
+  }
+
+  bool is_finished() {
+    std::lock_guard lock(mutex_);
+    return finished_;
+  }
+
+  void finish_if_expired() {
+    if (lab3::clock::now() >= s_->deadline - deadline_reserve) {
+      finish();
+    }
   }
 
   void finish() {
-    std::vector<lab3::answer::route_result> results(s_->routes.size());
-
-    std::lock_guard lock(mutex_);
-    for (size_t route_index = 0; route_index < s_->routes.size();
-         ++route_index) {
-      if (no_seats_[route_index]) {
-        results[route_index] = lab3::answer::route_result::no_seats();
-        continue;
+    {
+      std::lock_guard lock(mutex_);
+      if (finished_) {
+        return;
       }
 
-      int32_t total = 0;
-      bool flag_all_priced = true;
-      for (int32_t price : flight_prices_[route_index]) {
-        if (price < 0) {
-          flag_all_priced = false;
-          break;
+      finished_ = true;
+    }
+
+    timer_.cancel();
+    stop_.request_stop();
+
+    std::vector<lab3::answer::route_result> results(s_->routes.size());
+    {
+      std::lock_guard lock(mutex_);
+      for (size_t route_index = 0; route_index < s_->routes.size();
+           ++route_index) {
+        if (no_seats_[route_index]) {
+          results[route_index] = lab3::answer::route_result::no_seats();
+          continue;
         }
 
-        total += price;
-      }
+        int32_t total = 0;
+        bool flag_all_priced = true;
+        for (int32_t price : flight_prices_[route_index]) {
+          if (price < 0) {
+            flag_all_priced = false;
+            break;
+          }
+          total += price;
+        }
 
-      if (flag_all_priced) {
-        results[route_index] = lab3::answer::route_result::priced(total);
+        if (flag_all_priced) {
+          results[route_index] = lab3::answer::route_result::priced(total);
+        }
       }
     }
 
@@ -110,10 +151,19 @@ public:
 
   void request_finished(size_t request_index,
                         const lab3::price_result &result) {
-    process_price_result_for_request(request_index, result);
-    if (pending_.fetch_sub(1) == 1) {
-      finish();
+    {
+      std::lock_guard lock(mutex_);
+      if (finished_) {
+        return;
+      }
+
+      process_price_result_for_request(request_index, result);
+      --pending_;
+      if (pending_ != 0)
+        return;
     }
+
+    finish();
   }
 
 private:
@@ -123,7 +173,6 @@ private:
       return;
     }
 
-    std::lock_guard lock(mutex_);
     for (const auto &position : requests_[request_index].positions) {
       const auto &flight = s_->routes[position.route].flights[position.flight];
       const int32_t price = result.price_of(flight.id);
@@ -143,7 +192,10 @@ private:
   std::vector<std::vector<int32_t>> flight_prices_;
   std::vector<bool> no_seats_;
   std::atomic<size_t> pending_;
+  boost::asio::steady_timer timer_;
   std::mutex mutex_;
+  std::stop_source stop_;
+  bool finished_ = false;
 };
 
 class request_scheduler {
@@ -153,6 +205,10 @@ public:
 
   void submit(const std::shared_ptr<search_state> &state,
               size_t request_index) {
+    if (state->is_finished()) {
+      return;
+    }
+
     const auto &key = state->requests()[request_index].key;
 
     {
@@ -187,12 +243,21 @@ private:
       std::lock_guard lock(mutex_);
       auto &requests = airlines_[airline];
       --requests.inflight;
-      if (requests.waiting.empty())
-        return;
+      while (!requests.waiting.empty()) {
+        next = std::move(requests.waiting.front());
+        requests.waiting.pop_front();
+        if (next.state->is_finished()) {
+          next.state.reset();
+          continue;
+        }
 
-      next = std::move(requests.waiting.front());
-      requests.waiting.pop_front();
-      ++requests.inflight;
+        ++requests.inflight;
+        break;
+      }
+
+      if (!next.state) {
+        return;
+      }
     }
 
     post_task(std::move(next));
@@ -204,7 +269,14 @@ private:
     const lab3::price_key key = state->requests()[request_index].key;
 
     boost::asio::post(pool_, [this, state, request_index, key] {
-      const auto result = state->fetch(key);
+      state->finish_if_expired();
+
+      lab3::price_result result;
+      if (!state->is_finished()) {
+        result = state->fetch(key);
+        state->finish_if_expired();
+      }
+
       request_completed(key.airline);
       state->request_finished(request_index, result);
     });
@@ -229,13 +301,14 @@ public:
 
   void search(std::shared_ptr<const lab3::search> s,
               std::function<void(lab3::answer)> done) override {
-    auto state =
-        std::make_shared<search_state>(kit_, std::move(s), std::move(done));
+    auto state = std::make_shared<search_state>(kit_, std::move(s),
+                                                std::move(done), pool_);
     if (state->requests().empty()) {
       state->finish();
       return;
     }
 
+    state->set_timer(state);
     for (size_t request_index = 0; request_index < state->requests().size();
          ++request_index) {
       scheduler_.submit(state, request_index);
