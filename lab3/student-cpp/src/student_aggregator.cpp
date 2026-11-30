@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 
@@ -144,10 +146,86 @@ private:
   std::mutex mutex_;
 };
 
+class request_scheduler {
+public:
+  request_scheduler(lab3::kit &kit, boost::asio::thread_pool &pool)
+      : kit_(kit), pool_(pool) {}
+
+  void submit(const std::shared_ptr<search_state> &state,
+              size_t request_index) {
+    const auto &key = state->requests()[request_index].key;
+
+    {
+      std::lock_guard lock(mutex_);
+      auto &requests = airlines_[key.airline];
+      if (requests.inflight >= static_cast<size_t>(kit_.limit(key.airline))) {
+        requests.waiting.push_back({state, request_index});
+        return;
+      }
+
+      ++requests.inflight;
+    }
+
+    post_task({state, request_index});
+  }
+
+private:
+  struct queued_request {
+    std::shared_ptr<search_state> state;
+    size_t request_index;
+  };
+
+  struct airline_requests {
+    size_t inflight = 0;
+    std::deque<queued_request> waiting;
+  };
+
+  void request_completed(const std::string &airline) {
+    queued_request next;
+
+    {
+      std::lock_guard lock(mutex_);
+      auto &requests = airlines_[airline];
+      --requests.inflight;
+      if (requests.waiting.empty())
+        return;
+
+      next = std::move(requests.waiting.front());
+      requests.waiting.pop_front();
+      ++requests.inflight;
+    }
+
+    post_task(std::move(next));
+  }
+
+  void post_task(queued_request next) {
+    const auto state = std::move(next.state);
+    const size_t request_index = next.request_index;
+    const lab3::price_key key = state->requests()[request_index].key;
+
+    boost::asio::post(pool_, [this, state, request_index, key] {
+      const auto result = state->fetch(key);
+      request_completed(key.airline);
+      state->request_finished(request_index, result);
+    });
+  }
+
+  lab3::kit &kit_;
+  boost::asio::thread_pool &pool_;
+  std::unordered_map<std::string, airline_requests> airlines_;
+  std::mutex mutex_;
+};
+
 class student_aggregator : public lab3::aggregator {
 public:
   explicit student_aggregator(lab3::kit &k)
-      : kit_(k), pool_(std::max(1, k.int_option("pool", 4))) {}
+      : kit_(k), pool_(std::max(1, k.int_option("pool", 4))),
+        scheduler_(kit_, pool_) {}
+
+  ~student_aggregator() override {
+    pool_.stop();
+    pool_.join();
+  }
 
   void search(std::shared_ptr<const lab3::search> s,
               std::function<void(lab3::answer)> done) override {
@@ -160,19 +238,14 @@ public:
 
     for (size_t request_index = 0; request_index < state->requests().size();
          ++request_index) {
-      const key_request &request = state->requests()[request_index];
-      lab3::price_key key = request.key;
-
-      boost::asio::post(pool_, [state, request_index, key] {
-        auto res = state->fetch(key);
-        state->request_finished(request_index, res);
-      });
+      scheduler_.submit(state, request_index);
     }
   }
 
 private:
   lab3::kit &kit_;
   boost::asio::thread_pool pool_;
+  request_scheduler scheduler_;
 };
 
 LAB3_REGISTER("student", student_aggregator);
