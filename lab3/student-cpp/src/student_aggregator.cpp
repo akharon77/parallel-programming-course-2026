@@ -278,7 +278,12 @@ private:
       }
 
       request_completed(key.airline);
-      state->request_finished(request_index, result);
+
+      if (result.k == lab3::price_result::kind::err && !state->is_finished()) {
+        submit(state, request_index);
+      } else {
+        state->request_finished(request_index, result);
+      }
     });
   }
 
