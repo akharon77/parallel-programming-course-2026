@@ -296,7 +296,7 @@ private:
 class student_aggregator : public lab3::aggregator {
 public:
   explicit student_aggregator(lab3::kit &k)
-      : kit_(k), pool_(std::max(1, k.int_option("pool", 4))),
+      : kit_(k), pool_(std::max(1, k.int_option("pool", 128))),
         scheduler_(kit_, pool_) {}
 
   ~student_aggregator() override {
