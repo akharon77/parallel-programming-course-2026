@@ -58,7 +58,12 @@ public:
   search_state(lab3::kit &kit, std::shared_ptr<const lab3::search> s,
                std::function<void(lab3::answer)> done)
       : client_(kit.client), s_(std::move(s)), done_(std::move(done)),
-        requests_(collect_requests(*s_)), pending_(requests_.size()) {}
+        requests_(collect_requests(*s_)), no_seats_(s_->routes.size(), false),
+        pending_(requests_.size()) {
+    for (const auto &route : s_->routes) {
+      flight_prices_.emplace_back(route.flights.size(), -1);
+    }
+  }
 
   const std::vector<key_request> &requests() const { return requests_; }
 
@@ -73,21 +78,70 @@ public:
 
   void finish() {
     std::vector<lab3::answer::route_result> results(s_->routes.size());
+
+    std::lock_guard lock(mutex_);
+    for (size_t route_index = 0; route_index < s_->routes.size();
+         ++route_index) {
+      if (no_seats_[route_index]) {
+        results[route_index] = lab3::answer::route_result::no_seats();
+        continue;
+      }
+
+      int32_t total = 0;
+      bool flag_all_priced = true;
+      for (int32_t price : flight_prices_[route_index]) {
+        if (price < 0) {
+          flag_all_priced = false;
+          break;
+        }
+
+        total += price;
+      }
+
+      if (flag_all_priced) {
+        results[route_index] = lab3::answer::route_result::priced(total);
+      }
+    }
+
     done_(lab3::answer::of(*s_, std::move(results)));
   }
 
-  void request_finished() {
+  void request_finished(size_t request_index,
+                        const lab3::price_result &result) {
+    process_price_result_for_request(request_index, result);
     if (pending_.fetch_sub(1) == 1) {
       finish();
     }
   }
 
 private:
+  void process_price_result_for_request(size_t request_index,
+                                        const lab3::price_result &result) {
+    if (!result.ok()) {
+      return;
+    }
+
+    std::lock_guard lock(mutex_);
+    for (const auto &position : requests_[request_index].positions) {
+      const auto &flight = s_->routes[position.route].flights[position.flight];
+      const int32_t price = result.price_of(flight.id);
+
+      if (price < 0) {
+        no_seats_[position.route] = true;
+      } else {
+        flight_prices_[position.route][position.flight] = price;
+      }
+    }
+  }
+
   lab3::airline_client &client_;
   std::shared_ptr<const lab3::search> s_;
   std::function<void(lab3::answer)> done_;
   std::vector<key_request> requests_;
+  std::vector<std::vector<int32_t>> flight_prices_;
+  std::vector<bool> no_seats_;
   std::atomic<size_t> pending_;
+  std::mutex mutex_;
 };
 
 class student_aggregator : public lab3::aggregator {
@@ -104,13 +158,14 @@ public:
       return;
     }
 
-    for (const auto &request : state->requests()) {
+    for (size_t request_index = 0; request_index < state->requests().size();
+         ++request_index) {
+      const key_request &request = state->requests()[request_index];
       lab3::price_key key = request.key;
-      boost::asio::post(pool_, [state, key] {
-        auto res = state->fetch(key);
-        (void)res;
 
-        state->request_finished();
+      boost::asio::post(pool_, [state, request_index, key] {
+        auto res = state->fetch(key);
+        state->request_finished(request_index, res);
       });
     }
   }
